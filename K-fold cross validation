@@ -1,0 +1,125 @@
+from sklearn.model_selection import KFold
+import numpy as np
+import os
+import tensorflow as tf
+from keras.models import load_model
+from custom_data_generator import imageLoader
+import segmentation_models_3D as sm
+from unet_model import simple_unet_model
+from tensorflow.keras.callbacks import EarlyStopping
+import tensorflow.keras.backend as K
+
+# Load image and mask file names
+def load_filenames(img_dir, mask_dir):
+    img_list = sorted(os.listdir(img_dir))
+    mask_list = sorted(os.listdir(mask_dir))
+    return img_list, mask_list
+
+wt0, wt1, wt2, wt3 = 0.25, 0.25, 0.25, 0.25
+dice_loss = sm.losses.DiceLoss(class_weights=np.array([wt0, wt1, wt2, wt3])) 
+focal_loss = sm.losses.CategoricalFocalLoss()
+total_loss = dice_loss + (1 * focal_loss)
+
+iou_score = sm.metrics.IOUScore(threshold=0.5)
+
+def custom_iou_score(y_true, y_pred):
+    y_true = tf.cast(y_true, tf.float32)
+    y_pred = tf.cast(y_pred, tf.float32)
+    return iou_score(y_true, y_pred)
+
+def dice_coef(y_true, y_pred, smooth=1.0):
+    class_num = 4
+    for i in range(class_num):
+        y_true = tf.cast(y_true, tf.float32)
+        y_pred = tf.cast(y_pred, tf.float32)
+        y_true_f = K.flatten(y_true[:, :, :, :, i])
+        y_pred_f = K.flatten(y_pred[:, :, :, :, i])
+        intersection = K.sum(y_true_f * y_pred_f)
+        loss = ((2. * intersection + smooth) / (K.sum(y_true_f) + K.sum(y_pred_f) + smooth))
+        if i == 0:
+            total_loss = loss
+        else:
+            total_loss = total_loss + loss
+            
+    total_loss = total_loss / class_num
+    return total_loss
+
+def precision(y_true, y_pred):
+    y_true = tf.cast(y_true, tf.float32)
+    y_pred = tf.cast(y_pred, tf.float32)
+    true_positives = K.sum(K.round(K.clip(y_true * y_pred, 0, 1)))
+    predicted_positives = K.sum(K.round(K.clip(y_pred, 0, 1)))
+    precision = true_positives / (predicted_positives + K.epsilon())
+    return precision
+
+def sensitivity(y_true, y_pred):
+    y_true = tf.cast(y_true, tf.float32)
+    y_pred = tf.cast(y_pred, tf.float32)
+    true_positives = K.sum(K.round(K.clip(y_true * y_pred, 0, 1)))
+    possible_positives = K.sum(K.round(K.clip(y_true, 0, 1)))
+    return true_positives / (possible_positives + K.epsilon())
+
+def specificity(y_true, y_pred):
+    y_true = tf.cast(y_true, tf.float32)
+    y_pred = tf.cast(y_pred, tf.float32)
+    true_negatives = K.sum(K.round(K.clip((1 - y_true) * (1 - y_pred), 0, 1)))
+    possible_negatives = K.sum(K.round(K.clip(1 - y_true, 0, 1)))
+    return true_negatives / (possible_negatives + K.epsilon())
+
+metrics = ['accuracy', custom_iou_score, dice_coef, precision, sensitivity, specificity]
+
+LR = 0.0001
+optim = tf.keras.optimizers.Adam(LR)
+batch_size = 2
+
+# Initialize variables
+k = 5  # Number of folds
+img_dir = './input_data_3channels/images/'
+mask_dir = './input_data_3channels/masks/'
+
+img_list, mask_list = load_filenames(img_dir, mask_dir)
+kf = KFold(n_splits=k, shuffle=True, random_state=42)
+
+# Define the model creation function
+def create_model():
+    model = simple_unet_model(IMG_HEIGHT=128, IMG_WIDTH=128, IMG_DEPTH=128, IMG_CHANNELS=3, num_classes=4)
+    model.compile(optimizer=optim, loss=total_loss, metrics=metrics)
+    return model
+
+# Start from fold 2
+start_fold = 5
+
+# Loop over each fold
+for fold, (train_index, val_index) in enumerate(kf.split(img_list), start=1):
+    if fold < start_fold:
+        continue  # Skip already completed folds
+
+    print(f"Fold {fold}/{k}")
+
+    train_img_list = [img_list[i] for i in train_index]
+    train_mask_list = [mask_list[i] for i in train_index]
+    val_img_list = [img_list[i] for i in val_index]
+    val_mask_list = [mask_list[i] for i in val_index]
+
+    # Data generators for the current fold
+    train_datagen = imageLoader(img_dir, train_img_list, mask_dir, train_mask_list, batch_size)
+    val_datagen = imageLoader(img_dir, val_img_list, mask_dir, val_mask_list, batch_size)
+
+    # Create and train the model
+    model = create_model()
+    early_stopping = EarlyStopping(monitor='val_loss', patience=10, restore_best_weights=True)
+    
+    history = model.fit(
+        train_datagen,
+        steps_per_epoch=len(train_index) // batch_size,
+        epochs=80,
+        verbose=1,
+        validation_data=val_datagen,
+        validation_steps=len(val_index) // batch_size,
+        callbacks=[early_stopping]
+    )
+    
+    # Save the model for the current fold
+    model.save(f'brats_3dbackup_fold_{fold}.hdf5')
+
+# After all folds are processed, you can average the metrics or perform additional analysis
